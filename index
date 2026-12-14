@@ -1,0 +1,243 @@
+import httpx
+import asyncio
+import json
+from datetime import datetime
+from typing import List, Dict, Any
+from urllib.parse import urljoin
+
+class FinancialVulnerabilityScanner:
+    def __init__(self, base_url: str, timeout: int = 15):
+        """
+        Inicializa o scanner com a URL base do alvo.
+        """
+        self.base_url = base_url.rstrip('/')
+        if not self.base_url.startswith(('http://', 'https://')):
+            self.base_url = f"https://{self.base_url}"
+        
+        self.client = httpx.AsyncClient(
+            headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.5',
+                'Connection': 'keep-alive'
+            },
+            timeout=timeout,
+            follow_redirects=True
+        )
+        self.findings: List[Dict[str, Any]] = []
+
+    async def close(self):
+        """Fecha a sessão HTTP para liberar recursos."""
+        await self.client.aclose()
+
+    def _add_finding(self, category: str, severity: str, title: str, description: str, evidence: str = None):
+        """Registra uma vulnerabilidade encontrada."""
+        self.findings.append({
+            "timestamp": datetime.now().isoformat(),
+            "category": category,
+            "severity": severity,
+            "title": title,
+            "description": description,
+            "evidence": evidence
+        })
+
+    async def _request(self, method: str, path: str, **kwargs):
+        """Executa uma requisição HTTP de forma segura."""
+        url = urljoin(self.base_url, path)
+        try:
+            return await self.client.request(method, url, **kwargs)
+        except httpx.RequestException as e:
+            self._add_finding("Network Error", "INFO", "Falha de Conexão", f"Não foi possível conectar a {url}", str(e))
+            return None
+
+    async def scan_headers(self):
+        """Analisa headers de segurança e exposição de informações."""
+        print(f"  -> Analisando Headers...")
+        resp = await self._request('GET', '/')
+        if not resp:
+            return
+
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        
+        # Verificação de Headers de Segurança Críticos
+        security_headers = [
+            'strict-transport-security',
+            'x-content-type-options',
+            'x-frame-options',
+            'content-security-policy',
+            'referrer-policy'
+        ]
+        
+        for h in security_headers:
+            if h not in headers:
+                self._add_finding("Headers", "LOW", f"Header de Segurança Ausente: {h}", 
+                                  f"O header '{h}' não foi encontrado. Isso pode expor o site a ataques como Clickjacking ou MIME-sniffing.")
+
+        # Info Disclosure
+        if 'server' in headers:
+            self._add_finding("Info Disclosure", "INFO", "Server Header Exposto", 
+                              f"A tecnologia do servidor foi revelada: {headers['server']}.")
+        if 'x-powered-by' in headers:
+            self._add_finding("Info Disclosure", "INFO", "X-Powered-By Exposto", 
+                              f"O framework/backend foi revelado: {headers['x-powered-by']}.")
+
+    async def scan_exposed_files(self):
+        """Varre arquivos comuns que costumam ser esquecidos e expostos."""
+        print(f"  -> Varrendo Arquivos Expostos...")
+        common_paths = [
+            '.env', '.git/config', '.git/HEAD', 'backup.zip', 'site.zip', 
+            'db.sql', 'dump.sql', 'server-status', 'server-info', 
+            '.DS_Store', 'robots.txt', 'sitemap.xml', 'api-docs', 
+            'swagger.json', 'openapi.json', 'graphql', 'wp-login.php', 'admin.php'
+        ]
+        
+        for path in common_paths:
+            resp = await self._request('GET', f'/{path}')
+            if resp and resp.status_code == 200:
+                # Heurística de severidade: arquivos de configuração/backup são críticos
+                severity = "HIGH" if path in ['.env', '.git/config', 'backup.zip', 'db.sql'] else "MEDIUM"
+                preview = resp.text[:500].replace('\n', ' ')
+                self._add_finding("Exposed File", severity, f"Arquivo Sensível Exposto: /{path}", 
+                                  f"O arquivo /{path} está acessível publicamente. Pode conter credenciais, configurações internas ou backups.", preview)
+
+    async def scan_cors_misconfiguration(self):
+        """Testa se a configuração de CORS é permissiva demais."""
+        print(f"  -> Testando Configuração de CORS...")
+        test_origins = ['http://evil.com', 'https://evil.com', 'null', 'https://alvo.com.evil.com']
+        
+        for origin in test_origins:
+            resp = await self._request('GET', '/', headers={'Origin': origin})
+            if not resp:
+                continue
+            
+            access_control = resp.headers.get('Access-Control-Allow-Origin', '')
+            
+            # Caso 1: CORS com '*' em cookies autenticados
+            if access_control == '*' and 'set-cookie' in {k.lower() for k in resp.headers}:
+                self._add_finding("CORS", "HIGH", "CORS com '*' em Cookies Autenticados", 
+                                  "A API permite qualquer origem (*) mas envia cookies de sessão. Isso pode expor dados sensíveis a domínios maliciosos.")
+            
+            # Caso 2: CORS refletindo origem maliciosa
+            elif origin in access_control and 'evil.com' in origin:
+                self._add_finding("CORS", "CRITICAL", "CORS Refletindo Origem Maliciosa", 
+                                  f"O servidor reflete a origem '{origin}' no header Access-Control-Allow-Origin. Um atacante pode forjar requisições e ler respostas sensíveis.")
+
+    async def scan_rate_limiting(self, iterations: int = 5):
+        """Verifica se o servidor implementa limitação de taxa."""
+        print(f"  -> Testando Rate Limiting...")
+        status_codes = []
+        for _ in range(iterations):
+            resp = await self._request('GET', '/')
+            if resp:
+                status_codes.append(resp.status_code)
+            await asyncio.sleep(0.1)
+        
+        if 429 in status_codes:
+            self._add_finding("Rate Limiting", "INFO", "Rate Limiting Ativo", 
+                              "O servidor implementa Rate Limiting (HTTP 429).")
+        elif len(status_codes) > 0 and all(code == 200 for code in status_codes):
+            self._add_finding("Rate Limiting", "LOW", "Rate Limiting Ausente", 
+                              f"O endpoint respondeu 200 para todas as {iterations} requisições em rápida sucessão. Falta de proteção contra abuso/brute-force.")
+
+    async def scan_open_redirects(self):
+        """Testa parâmetros comuns para Open Redirects."""
+        print(f"  -> Testando Open Redirects...")
+        redirect_params = ['url', 'redirect', 'next', 'continue', 'returnTo', 'goto']
+        malicious_urls = [
+            "https://evil.com",
+            "https://alvo.com.evil.com",
+            "//evil.com",
+            "https://evil.com@alvo.com"
+        ]
+        
+        for param in redirect_params:
+            for mal_url in malicious_urls:
+                resp = await self._request('GET', '/', params={param: mal_url}, follow_redirects=False)
+                if resp and resp.status_code in [301, 302, 307, 308]:
+                    location = resp.headers.get('Location', '')
+                    # Verifica se o redirect foi para o domínio malicioso
+                    if 'evil.com' in location and 'alvo.com' not in location.split('//')[-1].split('/')[0]:
+                        self._add_finding("Open Redirect", "HIGH", "Open Redirect Detectado", 
+                                          f"O parâmetro '{param}' redireciona para '{mal_url}'. Isso pode ser usado para phishing.", 
+                                          f"Param: {param}, Location: {location}")
+
+    async def scan_financial_logic(self, deep_scan: bool = False):
+        """
+        Executa testes de lógica financeira.
+        Se deep_scan for True, tenta endpoints de API comuns para testes de IDOR e Tampering.
+        """
+        if not deep_scan:
+            return
+            
+        print(f"  -> Executando Testes de Lógica Financeira (Deep Scan)...")
+        
+        # Tenta descobrir um endpoint de API
+        common_api_paths = ['/api/v1/products', '/api/products', '/api/v1/cart', '/api/cart', '/graphql', '/api/v1/checkout', '/api/health']
+        target_api = None
+        for path in common_api_paths:
+            resp = await self._request('GET', path)
+            if resp and resp.status_code == 200:
+                target_api = path
+                break
+        
+        if not target_api:
+            print("    Nenhum endpoint de API comum encontrado.")
+            return
+
+        print(f"    Endpoint de API alvo: {target_api}")
+
+        # 1. Teste de IDOR (Insecure Direct Object Reference)
+        resp_idor = await self._request('GET', target_api, params={'id': 1, 'user_id': 1})
+        if resp_idor and resp_idor.status_code == 200:
+            try:
+                data = resp_idor.json()
+                if data and "error" not in str(data).lower():
+                    self._add_finding("IDOR", "MEDIUM", "Possível IDOR Detectado", 
+                                      f"O endpoint {target_api} retornou dados válidos para id=1. Isso pode permitir acessar dados de outros usuários.", 
+                                      str(data)[:300])
+            except:
+                pass
+
+        # 2. Teste de Tampering Financeiro (Valores Maliciosos)
+        malicious_payloads = [
+            {"price": -100.00, "quantity": 1},
+            {"amount": 0.01, "currency": "VND"}, # Moeda de baixo valor
+            {"discount": 100, "total": 50.00},   # Desconto maior que o total
+            {"quantity": 0, "price": 10.00}      # Quantidade zero
+        ]
+        
+        for payload in malicious_payloads:
+            resp_post = await self._request('POST', target_api, json=payload)
+            if resp_post and resp_post.status_code == 200:
+                try:
+                    data = resp_post.json()
+                    if "error" not in str(data).lower():
+                        self._add_finding("Financial Logic", "HIGH", "Validação Numérica Ineficaz", 
+                                          f"O payload malicioso {payload} foi aceito pelo servidor. Isso pode permitir roubos via desconto negativo ou quantidade zero.", 
+                                          str(data)[:300])
+                        break # Para de testar payloads se o primeiro for aceito
+                except:
+                    pass
+
+    async def run_scan(self, deep_scan: bool = False):
+        """Executa a suíte completa de scans."""
+        print(f"\nIniciando Scan em: {self.base_url}")
+        await self.scan_headers()
+        await self.scan_exposed_files()
+        await self.scan_cors_misconfiguration()
+        await self.scan_rate_limiting()
+        await self.scan_open_redirects()
+        await self.scan_financial_logic(deep_scan)
+        
+        report = self._generate_report()
+        await self.close()
+        return report
+
+    def _generate_report(self) -> Dict[str, Any]:
+        """Gera o relatório final em formato de dicionário."""
+        severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+        sorted_findings = sorted(self.findings, key=lambda x: severity_order.get(x['severity'], 5))
+        
+        return {
+            "target": self.base_url,
+            "scan
